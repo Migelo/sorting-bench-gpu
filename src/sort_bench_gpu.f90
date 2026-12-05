@@ -148,6 +148,8 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
     integer :: n_grid, iter, i, ix0, iy0, iz0, cell_idx, pos
     integer :: pass, bits_per_pass, radix_bins, radix_passes, bit_shift, radix_mask, b, max_key, key_bits, tmp
     integer :: total_iters, progress_step
+    integer, parameter :: radix_chunks = 1024   ! radix scatter chunks; table is 4096 x radix_chunks (16 MB)
+    integer :: ic, ilo, ihi, chunk_len, cnt, run_sum
     real(8) :: t0, t1, ts0, ts1, total_sec, avg_ms
     real(8) :: t_hist_zero_acc, t_hist_count_acc, t_prefix_acc, t_scatter_acc, t_gather_acc, t_writeback_acc
     real(8) :: t_hist_zero_pass, t_hist_count_pass, t_prefix_pass, t_scatter_pass
@@ -156,6 +158,7 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
     integer, allocatable :: indx(:), indy(:), indz(:), dest_idx(:), counts(:), hist(:)
     integer, allocatable :: t_indx(:), t_indy(:), t_indz(:)
     integer, allocatable :: key_a(:), key_b(:), perm_a(:), perm_b(:), radix_hist(:), radix_offsets(:)
+    integer, allocatable :: chunk_hist(:,:)
     real(real32), allocatable :: px(:), py(:), pz(:), pvx(:), pvy(:), pvz(:), pq(:)
     real(real32), allocatable :: t_px(:), t_py(:), t_pz(:), t_pvx(:), t_pvy(:), t_pvz(:), t_pq(:)
 
@@ -169,13 +172,13 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
     allocate(indx(npart), indy(npart), indz(npart), dest_idx(npart), counts(n_grid), hist(n_grid))
     allocate(t_indx(npart), t_indy(npart), t_indz(npart))
     allocate(key_a(npart), key_b(npart), perm_a(npart), perm_b(npart))
-    allocate(radix_hist(4096), radix_offsets(4096))
+    allocate(radix_hist(4096), radix_offsets(4096), chunk_hist(4096, radix_chunks))
     allocate(px(npart), py(npart), pz(npart), pvx(npart), pvy(npart), pvz(npart), pq(npart))
     allocate(t_px(npart), t_py(npart), t_pz(npart), t_pvx(npart), t_pvy(npart), t_pvz(npart), t_pq(npart))
 
     !$omp target enter data map(to: indx0, indy0, indz0, px0, py0, pz0, pvx0, pvy0, pvz0, pq0)
     !$omp target enter data map(alloc: indx, indy, indz, dest_idx, counts, hist, t_indx, t_indy, t_indz)
-    !$omp target enter data map(alloc: key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets)
+    !$omp target enter data map(alloc: key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets, chunk_hist)
     !$omp target enter data map(alloc: px, py, pz, pvx, pvy, pvz, pq, t_px, t_py, t_pz, t_pvx, t_pvy, t_pvz, t_pq)
 
     total_sec = 0.0d0
@@ -290,6 +293,12 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
             if (bits_per_pass > 12) bits_per_pass = 12
             radix_bins = ishft(1, bits_per_pass)
             radix_mask = radix_bins - 1
+            ! Each LSD pass must be stable, which a parallel atomic scatter is not. So split the
+            ! input into radix_chunks contiguous chunks: each chunk counts its own digits,
+            ! a scan in bucket-major, chunk-minor order gives every (bucket, chunk) its start
+            ! offset, and each chunk then scatters its own elements in index order. No atomics,
+            ! and the result does not depend on thread count or scheduling.
+            chunk_len = (npart + radix_chunks - 1)/radix_chunks
 
             max_key = 0
             !$omp target teams distribute parallel do private(i,cell_idx)
@@ -318,10 +327,11 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
             do pass = 1, radix_passes
                 bit_shift = (pass - 1)*bits_per_pass
                 ts0 = omp_get_wtime()
-                !$omp target teams distribute parallel do private(b)
-                do b = 1, radix_bins
-                    radix_hist(b) = 0
-                    radix_offsets(b) = 0
+                !$omp target teams distribute parallel do collapse(2) private(ic,b)
+                do ic = 1, radix_chunks
+                    do b = 1, radix_bins
+                        chunk_hist(b,ic) = 0
+                    end do
                 end do
                 !$omp end target teams distribute parallel do
                 ts1 = omp_get_wtime()
@@ -330,19 +340,25 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
 
                 ts0 = omp_get_wtime()
                 if (mod(pass,2) == 1) then
-                    !$omp target teams distribute parallel do private(i,b)
-                    do i = 1, npart
-                        b = iand(ishft(key_a(i), -bit_shift), radix_mask) + 1
-                        !$omp atomic update
-                        radix_hist(b) = radix_hist(b) + 1
+                    !$omp target teams distribute parallel do private(ic,ilo,ihi,i,b)
+                    do ic = 1, radix_chunks
+                        ilo = (ic - 1)*chunk_len + 1
+                        ihi = min(ic*chunk_len, npart)
+                        do i = ilo, ihi
+                            b = iand(ishft(key_a(i), -bit_shift), radix_mask) + 1
+                            chunk_hist(b,ic) = chunk_hist(b,ic) + 1
+                        end do
                     end do
                     !$omp end target teams distribute parallel do
                 else
-                    !$omp target teams distribute parallel do private(i,b)
-                    do i = 1, npart
-                        b = iand(ishft(key_b(i), -bit_shift), radix_mask) + 1
-                        !$omp atomic update
-                        radix_hist(b) = radix_hist(b) + 1
+                    !$omp target teams distribute parallel do private(ic,ilo,ihi,i,b)
+                    do ic = 1, radix_chunks
+                        ilo = (ic - 1)*chunk_len + 1
+                        ihi = min(ic*chunk_len, npart)
+                        do i = ilo, ihi
+                            b = iand(ishft(key_b(i), -bit_shift), radix_mask) + 1
+                            chunk_hist(b,ic) = chunk_hist(b,ic) + 1
+                        end do
                     end do
                     !$omp end target teams distribute parallel do
                 end if
@@ -351,6 +367,19 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
                 if (iter > warmup) t_hist_count_acc = t_hist_count_acc + (ts1 - ts0)
 
                 ts0 = omp_get_wtime()
+                ! Per bucket: turn chunk counts into exclusive offsets within the bucket, and
+                ! keep the bucket total; then scan the bucket totals into bucket start offsets.
+                !$omp target teams distribute parallel do private(b,ic,cnt,run_sum)
+                do b = 1, radix_bins
+                    run_sum = 0
+                    do ic = 1, radix_chunks
+                        cnt = chunk_hist(b,ic)
+                        chunk_hist(b,ic) = run_sum
+                        run_sum = run_sum + cnt
+                    end do
+                    radix_hist(b) = run_sum
+                end do
+                !$omp end target teams distribute parallel do
                 !$omp target map(alloc: radix_hist, radix_offsets) firstprivate(radix_bins)
                 radix_offsets(1) = 0
                 do b = 2, radix_bins
@@ -363,29 +392,31 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
 
                 ts0 = omp_get_wtime()
                 if (mod(pass,2) == 1) then
-                    !$omp target teams distribute parallel do private(i,b,pos)
-                    do i = 1, npart
-                        b = iand(ishft(key_a(i), -bit_shift), radix_mask) + 1
-                        !$omp atomic capture
-                        pos = radix_offsets(b)
-                        radix_offsets(b) = radix_offsets(b) + 1
-                        !$omp end atomic
-                        pos = pos + 1
-                        key_b(pos) = key_a(i)
-                        perm_b(pos) = perm_a(i)
+                    !$omp target teams distribute parallel do private(ic,ilo,ihi,i,b,pos)
+                    do ic = 1, radix_chunks
+                        ilo = (ic - 1)*chunk_len + 1
+                        ihi = min(ic*chunk_len, npart)
+                        do i = ilo, ihi
+                            b = iand(ishft(key_a(i), -bit_shift), radix_mask) + 1
+                            pos = radix_offsets(b) + chunk_hist(b,ic) + 1
+                            chunk_hist(b,ic) = chunk_hist(b,ic) + 1
+                            key_b(pos) = key_a(i)
+                            perm_b(pos) = perm_a(i)
+                        end do
                     end do
                     !$omp end target teams distribute parallel do
                 else
-                    !$omp target teams distribute parallel do private(i,b,pos)
-                    do i = 1, npart
-                        b = iand(ishft(key_b(i), -bit_shift), radix_mask) + 1
-                        !$omp atomic capture
-                        pos = radix_offsets(b)
-                        radix_offsets(b) = radix_offsets(b) + 1
-                        !$omp end atomic
-                        pos = pos + 1
-                        key_a(pos) = key_b(i)
-                        perm_a(pos) = perm_b(i)
+                    !$omp target teams distribute parallel do private(ic,ilo,ihi,i,b,pos)
+                    do ic = 1, radix_chunks
+                        ilo = (ic - 1)*chunk_len + 1
+                        ihi = min(ic*chunk_len, npart)
+                        do i = ilo, ihi
+                            b = iand(ishft(key_b(i), -bit_shift), radix_mask) + 1
+                            pos = radix_offsets(b) + chunk_hist(b,ic) + 1
+                            chunk_hist(b,ic) = chunk_hist(b,ic) + 1
+                            key_a(pos) = key_b(i)
+                            perm_a(pos) = perm_b(i)
+                        end do
                     end do
                     !$omp end target teams distribute parallel do
                 end if
@@ -462,7 +493,8 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
         t1 = omp_get_wtime()
         if (iter > warmup) total_sec = total_sec + (t1 - t0)
         if (iter == 1 .or. iter == warmup .or. iter == warmup + 1 .or. mod(iter,progress_step) == 0 .or. iter == total_iters) then
-            print '(A,1X,A,1X,A,I0,A,I0,A,F9.3)', 'progress', trim(name), 'iter', iter, '/', total_iters, ' step_ms=', 1000.0d0*(t1-t0)
+            print '(A,1X,A,1X,A,I0,A,I0,A,F9.3)', 'progress', trim(name), 'iter', iter, '/', total_iters, &
+                  ' step_ms=', 1000.0d0*(t1-t0)
         end if
     end do
 
@@ -490,12 +522,12 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
 
     !$omp target exit data map(delete: indx0, indy0, indz0, px0, py0, pz0, pvx0, pvy0, pvz0, pq0)
     !$omp target exit data map(delete: indx, indy, indz, dest_idx, counts, hist, t_indx, t_indy, t_indz)
-    !$omp target exit data map(delete: key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets)
+    !$omp target exit data map(delete: key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets, chunk_hist)
     !$omp target exit data map(delete: px, py, pz, pvx, pvy, pvz, pq, t_px, t_py, t_pz, t_pvx, t_pvy, t_pvz, t_pq)
 
     deallocate(indx, indy, indz, dest_idx, counts, hist)
     deallocate(t_indx, t_indy, t_indz)
-    deallocate(key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets)
+    deallocate(key_a, key_b, perm_a, perm_b, radix_hist, radix_offsets, chunk_hist)
     deallocate(px, py, pz, pvx, pvy, pvz, pq)
     deallocate(t_px, t_py, t_pz, t_pvx, t_pvy, t_pvz, t_pq)
 end subroutine run_bench_variant
