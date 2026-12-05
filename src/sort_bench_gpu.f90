@@ -238,10 +238,13 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
             !$omp target teams distribute parallel do private(i,cell_idx,pos)
             do i = 1, npart
                 cell_idx = dest_idx(i)
+                ! Capture-old-then-update: ifx turns update-then-capture into a slow CAS loop on Intel GPUs.
+                ! See https://github.com/Migelo/ifx-omp-atomic-capture
                 !$omp atomic capture
-                counts(cell_idx) = counts(cell_idx) + 1
                 pos = counts(cell_idx)
+                counts(cell_idx) = counts(cell_idx) + 1
                 !$omp end atomic
+                pos = pos + 1
                 dest_idx(i) = pos
             end do
             !$omp end target teams distribute parallel do
@@ -265,9 +268,10 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
             do i = 1, npart
                 cell_idx = dest_idx(i)
                 !$omp atomic capture
-                counts(cell_idx) = counts(cell_idx) + 1
                 pos = counts(cell_idx)
+                counts(cell_idx) = counts(cell_idx) + 1
                 !$omp end atomic
+                pos = pos + 1
                 t_indx(pos) = indx(i)
                 t_indy(pos) = indy(i)
                 t_indz(pos) = indz(i)
@@ -363,9 +367,10 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
                     do i = 1, npart
                         b = iand(ishft(key_a(i), -bit_shift), radix_mask) + 1
                         !$omp atomic capture
-                        radix_offsets(b) = radix_offsets(b) + 1
                         pos = radix_offsets(b)
+                        radix_offsets(b) = radix_offsets(b) + 1
                         !$omp end atomic
+                        pos = pos + 1
                         key_b(pos) = key_a(i)
                         perm_b(pos) = perm_a(i)
                     end do
@@ -375,9 +380,10 @@ subroutine run_bench_variant(name, variant, radix_bits_override, repeats, warmup
                     do i = 1, npart
                         b = iand(ishft(key_b(i), -bit_shift), radix_mask) + 1
                         !$omp atomic capture
-                        radix_offsets(b) = radix_offsets(b) + 1
                         pos = radix_offsets(b)
+                        radix_offsets(b) = radix_offsets(b) + 1
                         !$omp end atomic
+                        pos = pos + 1
                         key_a(pos) = key_b(i)
                         perm_a(pos) = perm_b(i)
                     end do
