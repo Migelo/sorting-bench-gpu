@@ -33,3 +33,4 @@ cmake --build build -j 8
 - NVHPC default offload target is set to `-gpu=ccall`.
 - Override target with `-DOMP_TARGET_OFFLOAD_FLAGS="-gpu=cc120"` (or similar) at configure time.
 - `sort_bench_onedpl` requires Intel oneAPI/IntelLLVM (`oneapi/dpl` headers + SYCL runtime).
+- The `!$omp atomic capture` blocks are written capture-old-then-update on purpose: ifx compiles the update-then-capture form into a slow compare-and-swap loop on Intel GPUs (see https://github.com/Migelo/ifx-omp-atomic-capture).
